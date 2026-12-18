@@ -25,14 +25,15 @@ but S-Boot's own EDTBO overlays write `memory@…` nodes using **2 address cells
 The overlay therefore does not match the root's cell layout, the memory nodes are interpreted with
 the wrong stride, and the kernel builds a bogus RAM map.
 
-**Fix:** a `-k` (kexec/bootloader-compatible) variant of the device tree whose root is
-`#address-cells = <2>; #size-cells = <1>;` when booting through S-Boot. The native tree keeps 2+2.
+**Fix:** a separate device tree for booting through S-Boot, whose root is
+`#address-cells = <2>; #size-cells = <1>;`. The trees that S-Boot does not load keep 2+2.
 
 **Why it matters:** this is invisible in the source. It only appears when S-Boot's overlays are
 applied on top, so a DT that is perfectly valid for `dtc` can still produce a broken RAM map.
 
-> Two separate trees are therefore maintained: `exynos2200-b0s.dts` (2+2, mainline-native) and
-> `exynos2200-b0s-kx.dts` (2+1, S-Boot-compatible).
+> The S-Boot tree is `exynos2200-b0s-native.dts` (2+1). `exynos2200-b0s.dts` and the kexec payload
+> `exynos2200-b0s-kx.dts` use 2+2. Earlier versions of this document wrongly described the kexec
+> tree as 2+1.
 
 ---
 
@@ -48,7 +49,7 @@ boot at all.
 **Fix:** build the DTB with overlay support:
 
 ```sh
-make DTC_FLAGS=-@ exynos2200-b0s-kx.dtb
+make DTC_FLAGS=-@ exynos/exynos2200-b0s-native.dtb
 ```
 
 **This single flag is the difference between "boots" and "hard-bricks into Download mode".** It is
@@ -131,12 +132,17 @@ missing produces a failure whose message does not name the cause.
 
 ## Verification
 
-The trees in this repository compile cleanly against vanilla **linux-6.17**:
+The trees build with `dtc -@` on linux-6.17 with the whole series applied:
 
 ```
-exynos2200-b0s.dts      dtc -@ → 59,541 B dtb, 331 nodes   (2+2, mainline-native)
-exynos2200-b0s-kx.dts   dtc -@ → 62,063 B dtb, 358 nodes   (2+1, S-Boot-compatible)
+exynos2200-b0s.dts          59,541 B dtb, 331 nodes   (2+2, base board file)
+exynos2200-b0s-kx.dts       62,944 B dtb, 360 nodes   (2+2, kexec payload)
+exynos2200-b0s-native.dts   64,282 B dtb, 376 nodes   (2+1, booted by S-Boot)
 ```
+
+They also build from `dtb/` against vanilla 6.17, with 8 nodes fewer each, because patch 0013 adds
+nodes to `exynos2200.dtsi`. The native tree gives two `ranges_format` warnings: its root uses one
+size cell and the SoC bus two.
 
 and `arch/arm64/boot/dts/exynos/Makefile` lists:
 

@@ -24,11 +24,14 @@ patches/
   0006-phy-samsung-exynos2200-usbdp-clean-USBDP-combo-PHY.patch
   0007-arm64-dts-exynos2200-add-b0s-S22-Ultra-and-its-kexec.patch
   0008-b0s-take-USBDP-eUSB2-reset-ACPM-and-DPU-addresses.patch
+  0009 ... 0017                 native boot, touch, keys, battery, temperatures
 dtb/
-  exynos2200-b0s.dts            2+2 cells, mainline-native,   331 nodes
-  exynos2200-b0s-kx.dts         2+1 cells, S-Boot-compatible, 358 nodes
+  exynos2200-b0s.dts            2+2 cells, base board file
+  exynos2200-b0s-kx.dts         2+2 cells, kexec payload
+  exynos2200-b0s-native.dts     2+1 cells, booted directly by S-Boot
 docs/
   DT-ABI-FINDINGS.md            the S-Boot device-tree requirements
+  NATIVE-BOOT-NOTES.md          what S-Boot leaves behind, and how to handle it
 ```
 
 ## The patch series
@@ -42,9 +45,21 @@ docs/
 | **0006** | clean up the Exynos 2200 USBDP combo PHY |
 | **0007** | **device tree for the S22 Ultra** — the headline artifact |
 | **0008** | USBDP/eUSB2 reset, ACPM and DPU addresses from the live device |
+| **0009** | device tree for booting directly from S-Boot, without kexec |
+| **0010** | native boot support: watchdogs, reboot target, PMIC rails, display trigger |
+| **0011** | backport: battery health fix in the `max17042` driver (André Draszik) |
+| **0012** | Exynos 2200 SPI support (256-byte FIFO) |
+| **0013** | touch SPI and MAX77705 I2C buses in the device tree |
+| **0014** | touchscreen driver (STM FTS over SPI) |
+| **0015** | power and volume-down keys |
+| **0016** | charger status, read-only |
+| **0017** | CPU and SoC temperature zones |
 
-Each is shaped for submission to the relevant subsystem list. `SERIES` records the apply order and
-the target tree.
+0002-0008 are shaped for submission to the relevant subsystem lists. 0009-0017 work on the device but
+are not cleaned up for submission. `SERIES` records the apply order.
+
+Boot with `cpuidle.off=1`: deep CPU idle hangs without a driver that is not published yet. See
+[`docs/NATIVE-BOOT-NOTES.md`](docs/NATIVE-BOOT-NOTES.md).
 
 ## The device tree — why it is shaped the way it is
 
@@ -68,7 +83,7 @@ from a sibling board and not guessed.
 
 ## Verify it
 
-Both trees compile against vanilla `linux-6.17`:
+All three trees compile against vanilla `linux-6.17`. For example:
 
 ```sh
 TREE=/path/to/linux-6.17
@@ -88,14 +103,17 @@ Apply the series:
 ```sh
 git clone --depth 1 -b v6.17 https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
 cd linux
-for p in ../patches/000*.patch; do git am "$p" || break; done
+for p in ../patches/00*.patch; do git am "$p" || break; done
 ```
 
 ## Scope
 
-This is the **device tree and supporting platform patches**. It is not the whole port: the boot
-route onto this hardware (kexec from the stock kernel) and the remaining platform bring-up live
-outside this repository.
+This is the **device tree, the native boot path and basic peripherals**. It is not the whole port.
+
+The phone first booted 6.17 natively on 10 October 2026. The development tree runs Android on it, with
+Wi-Fi, mobile data, calls, GPU, audio and cameras working to varying degrees. Suspend does not work
+yet. That code is not here: much of it is ported from Samsung's GPL kernel sources and needs
+cleanup and proper credit before it is published.
 
 Nothing here is a Samsung binary. No vendor modules, no firmware, no images — source only.
 
@@ -110,9 +128,18 @@ This repository adds the **`b0s` (Galaxy S22 Ultra) device-specific pieces**,
 the S-Boot-compatible variant, and the device-tree ABI findings documented in
 `docs/DT-ABI-FINDINGS.md`.
 
-**No code from any vendor kernel, Android kernel fork, or third-party
-Android device tree is included.** Every patch in `patches/` is authored by
-hacenbm144 and applies to vanilla Linux 6.17.
+**No code is copied from a vendor kernel, Android kernel fork, or third-party Android device
+tree.** Some hardware facts do come from Samsung's GPL sources and vendor modules: the touch
+controller's command and event formats (0014), register values and offsets (0010), and clock rates
+and addresses.
+
+0011 is a backport of a mainline fix by **André Draszik**. The bus nodes in 0013 follow the
+upstream 6.18 `exynos2200.dtsi`. Everything else in `patches/` is authored by hacenbm144.
+
+## Related work
+
+[JeyKul/s22u-mainline](https://github.com/JeyKul/s22u-mainline) is a separate port of mainline 7.3 to
+the same phone.
 
 ## AI assistance disclosure
 
@@ -128,12 +155,11 @@ The assistance covered:
 - writing the experiment modules, the reverse-engineering scripts, and the
   documentation in `docs/`.
 
-**What the AI did not do:** it had no access to the hardware. Every claim about
-this device was produced by running code on a physical Galaxy S22 Ultra —
-reading `/proc/device-tree`, booting kernels, flashing payloads, and observing
-where a boot stopped. The AI proposed; the hardware decided. Several proposals
-were wrong, and the corrections are recorded in the campaign history rather
-than edited out — the retractions are part of the evidence.
+**Hardware access:** for patches 0002-0008 this file used to say that the AI had no access to the
+hardware. That does not describe the later work: for 0009-0017, Claude also ran commands, builds and
+tests on the phone through tools on the author's PC, under his direction. Every claim about this
+device still comes from running code on a physical Galaxy S22 Ultra. The AI proposed; the hardware
+decided.
 
 **Accountability:** every commit carries `Signed-off-by:` from a human
 (hacenbm144), who reviewed the content, tested it on hardware, and is
