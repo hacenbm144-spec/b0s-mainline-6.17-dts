@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/* k1b244: native only - kx-b0s-boot resets Samsung's reboot request to "normal" at boot */
+&{/chosen/kexec-boot@2060000} {
+	samsung,reboot-normal;
+};

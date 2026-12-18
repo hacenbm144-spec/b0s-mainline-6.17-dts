@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * Samsung Galaxy S22 Ultra (b0s) - mainline booted DIRECTLY by S-Boot from the recovery
+ * partition (boot header v2: kernel + ramdisk + DT table + recovery_dtbo), no kexec.
+ *
+ * = the kexec payload DT (proven k1b235/k1b236) plus what S-Boot expects / leaves behind:
+ *  - root dtb-hw_rev / dtb-hw_rev_end + "samsung,s5e9925" compatible (S-Boot DT selection;
+ *    copied from the stock recovery DT table entry: custom 0..0xff)
+ *  - the debug-snapshot log regions S-Boot reserves at 0xfd000000..0xff210000
+ *  - S-Boot's splash framebuffer (s3cfb.bootloaderfb=0xf6200000), kept no-map until the
+ *    DPU is re-pointed at kx_fb
+ */
+#include "exynos2200-b0s-kx.dts"
+
+/ {
+	compatible = "samsung,b0s", "samsung,exynos2200", "samsung,s5e9925";
+	model = "Samsung Galaxy S22 Ultra (SM-S908B) mainline (native)";
+	dtb-hw_rev = <0x00>;
+	dtb-hw_rev_end = <0xff>;
+
+	reserved-memory {
+		sboot_ess_logs@fd000000 { reg = <0x0 0xfd000000 0x0 0x2210000>; no-map; };
+		sboot_fb@f6200000 { reg = <0x0 0xf6200000 0x0 0x2000000>; no-map; };
+	};
+};
+#include "exynos2200-b0s-sboot-stubs.dtsi"
+#include "exynos2200-b0s-native-cells.dtsi"
+#include "exynos2200-b0s-native-rmem.dtsi"
+#include "exynos2200-b0s-native-reboot.dtsi"
+#include "exynos2200-b0s-native-wdt.dtsi"

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * k1b241: S-Boot applies its built-in "EDTBO" debug-policy overlay (extracted from epbl) to
+ * every DTB it boots. Its __fixups__ need these labels in the main DTB's __symbols__
+ * (the DTB must be built with -@). These stub nodes exist only to receive S-Boot's writes;
+ * no driver binds them (no compatible), and the memory they describe is reserved separately
+ * (sboot_ess_logs).
+ */
+/ {
+	sboot-stubs {
+		#address-cells = <2>;
+		#size-cells = <1>;
+
+		dpm: dpm { };
+		dss: dss { };
+		ehld_dbgc: ehld-dbgc { };
+		itmon: itmon { };
+		memlogger_policy: memlogger-policy { };
+		log_arrdumpreset: log-arrdumpreset { };
+		log_first: log-first { };
+		log_kevents: log-kevents { };
+		log_kevents_small: log-kevents-small { };
+		log_ppc: log-ppc { };
+		log_bcm: log-bcm { };
+		log_platform: log-platform { };
+		log_s2d: log-s2d { };
+	};
+};

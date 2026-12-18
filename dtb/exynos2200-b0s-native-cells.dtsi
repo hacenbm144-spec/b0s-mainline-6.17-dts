@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
+/*
+ * k1b242: S-Boot creates the memory@ nodes itself ("[MEM_NODE] Initialized %u memory nodes")
+ * in its own 2+1 cell layout (its DT root: #address-cells 2, #size-cells 1). k1b241 kept the
+ * mainline 2+2 root and panicked in paging_init ("Failed to allocate page table page"):
+ * memblock got a garbled RAM map. Use the S-Boot layout at the root. Only memory@ is parsed
+ * with the root cells here: /soc has an empty ranges, reserved-memory/chosen/cpus carry their own.
+ */
+/ {
+	#size-cells = <1>;
+
+	/delete-node/ memory@80000000;
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x36c00000>,
+		      <0x0 0xc1400000 0x1ec00000>,
+		      <0x0 0xe1300000 0x1ed00000>,
+		      <0x8 0x80000000 0x80000000>,
+		      <0x9 0x00000000 0x80000000>,
+		      <0x9 0x80000000 0x80000000>;
+	};
+};
