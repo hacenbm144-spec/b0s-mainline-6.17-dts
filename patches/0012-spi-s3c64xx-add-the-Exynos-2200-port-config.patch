@@ -1,0 +1,70 @@
+From 2b6ee9462092245b45166cb6411f80f107aa2997 Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:07 +0000
+Subject: [PATCH 12/17] spi: s3c64xx: add the Exynos 2200 port config
+
+The Exynos 2200 USI SPI is like gs101 but has a 256-byte FIFO. With the gs101
+value (64) the RX level of the IRQ path is wrong and transfers over 32 bytes
+time out; with 256, transfers of 34 and 130 bytes complete on the b0s.
+
+Also match the generic "samsung,exynos-spi" compatible used by the vendor
+device tree.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ drivers/spi/spi-s3c64xx.c | 31 +++++++++++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/drivers/spi/spi-s3c64xx.c b/drivers/spi/spi-s3c64xx.c
+index b1567243a..bd887458e 100644
+--- a/drivers/spi/spi-s3c64xx.c
++++ b/drivers/spi/spi-s3c64xx.c
+@@ -1638,6 +1638,27 @@ static const struct platform_device_id s3c64xx_spi_driver_ids[] = {
+ };
+ MODULE_DEVICE_TABLE(platform, s3c64xx_spi_driver_ids);
+ 
++/*
++ * Exynos 2200 (verified on b0s, k1b259): gs101-style USI SPI with a 256-byte FIFO.
++ *  - fifo_depth 256: vendor DT samsung,spi-fifosize = 0x100.  With 64 (the gs101 value) the
++ *    RX_RDY_LVL of the IRQ path (> 32 B transfers) is programmed in the wrong units and never
++ *    trips (-ETIMEDOUT, IRQ count 0); with 256 a 34 B and a 130 B transfer complete via the IRQ.
++ *  - 32-bit FIFO access, as the exynos2200 UART (upstream reuses gs101 support for that limit).
++ *  - two clocks ("spi", "spi_busclk0"): mainline PERIC2 has no separate ioclk gate.
++ */
++static const struct s3c64xx_spi_port_config exynos2200_spi_port_config = {
++	.fifo_depth	= 256,
++	.rx_fifomask	= S3C64XX_SPI_ST_RX_FIFO_RDY_V2,
++	.tx_fifomask	= S3C64XX_SPI_ST_TX_FIFO_RDY_V2,
++	.tx_st_done	= 25,
++	.clk_div	= 4,
++	.high_speed	= true,
++	.clk_from_cmu	= true,
++	.has_loopback	= true,
++	.use_32bit_io	= true,
++	.quirks		= S3C64XX_SPI_QUIRK_CS_AUTO,
++};
++
+ static const struct of_device_id s3c64xx_spi_dt_match[] = {
+ 	{ .compatible = "google,gs101-spi",
+ 			.data = &gs101_spi_port_config,
+@@ -1666,6 +1687,16 @@ static const struct of_device_id s3c64xx_spi_dt_match[] = {
+ 	{ .compatible = "samsung,exynosautov9-spi",
+ 			.data = &exynosautov9_spi_port_config,
+ 	},
++	{
++		/* the live vendor DT describes every SPI node with the generic compatible; our
++		 * b0s DTS uses the specific one and keeps the generic as an alias */
++		.compatible = "samsung,exynos2200-spi",
++		.data = &exynos2200_spi_port_config,
++	},
++	{
++		.compatible = "samsung,exynos-spi",
++		.data = &exynos2200_spi_port_config,
++	},
+ 	{ .compatible = "tesla,fsd-spi",
+ 			.data = &fsd_spi_port_config,
+ 	},
+-- 
+2.53.0
+

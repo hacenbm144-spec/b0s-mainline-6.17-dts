@@ -1,0 +1,205 @@
+From e9354960112e8e3269a8bccea8620028752c98ed Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:06 +0000
+Subject: [PATCH 10/17] soc: samsung: b0s boot: support a native boot from
+ S-Boot
+
+A direct S-Boot boot differs from the kexec path in four ways:
+
+ - both cluster watchdogs are left armed and reset the phone after about
+   50 s: stop them when samsung,stop-watchdogs is present;
+ - the reboot request still says "recovery": write the values of a plain
+   reboot, so the next reset starts Android (samsung,reboot-normal);
+ - some PMIC rails are already on: accept them instead of reporting a
+   mismatch;
+ - the DPU TE trigger is disabled and the display sysmmu may be in bypass:
+   enable the trigger, and give the layer the physical address in bypass.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ .../exynos/exynos2200-b0s-native-reboot.dtsi  |  5 +
+ .../dts/exynos/exynos2200-b0s-native-wdt.dtsi | 22 +++++
+ .../boot/dts/exynos/exynos2200-b0s-native.dts |  2 +
+ drivers/soc/samsung/kx-b0s-boot.c             | 91 ++++++++++++++++++-
+ 4 files changed, 118 insertions(+), 2 deletions(-)
+ create mode 100644 arch/arm64/boot/dts/exynos/exynos2200-b0s-native-reboot.dtsi
+ create mode 100644 arch/arm64/boot/dts/exynos/exynos2200-b0s-native-wdt.dtsi
+ mode change 100755 => 100644 drivers/soc/samsung/kx-b0s-boot.c
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos2200-b0s-native-reboot.dtsi b/arch/arm64/boot/dts/exynos/exynos2200-b0s-native-reboot.dtsi
+new file mode 100644
+index 000000000..c66f20965
+--- /dev/null
++++ b/arch/arm64/boot/dts/exynos/exynos2200-b0s-native-reboot.dtsi
+@@ -0,0 +1,5 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/* k1b244: native only - kx-b0s-boot resets Samsung's reboot request to "normal" at boot */
++&{/chosen/kexec-boot@2060000} {
++	samsung,reboot-normal;
++};
+diff --git a/arch/arm64/boot/dts/exynos/exynos2200-b0s-native-wdt.dtsi b/arch/arm64/boot/dts/exynos/exynos2200-b0s-native-wdt.dtsi
+new file mode 100644
+index 000000000..b474a5604
+--- /dev/null
++++ b/arch/arm64/boot/dts/exynos/exynos2200-b0s-native-wdt.dtsi
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++/* k1b245: native only - S-Boot leaves the cluster watchdogs armed; kx-b0s-boot stops them early */
++&{/chosen/kexec-boot@2060000} {
++	samsung,stop-watchdogs;
++	reg = <0x0 0x02060000 0x0 0x50000>,
++	      <0x0 0x15900000 0x0 0x1000>,
++	      <0x0 0x19f00000 0x0 0x1000>,
++	      <0x0 0x19f10000 0x0 0x10000>,
++	      <0x0 0x19f30000 0x0 0x10000>,
++	      <0x0 0x1ad0e000 0x0 0x1000>,
++	      <0x0 0x1ad00000 0x0 0x8000>,
++	      <0x0 0x1af00000 0x0 0x8000>,
++	      <0x0 0x1ac40000 0x0 0x10000>,
++	      <0x0 0x1ac50000 0x0 0x10000>,
++	      <0x0 0x1ae40000 0x0 0x10000>,
++	      <0x0 0x1ae50000 0x0 0x10000>,
++	      <0x0 0x10050000 0x0 0x100>,
++	      <0x0 0x10060000 0x0 0x100>;
++	reg-names = "acpm-sram", "apm-mbox", "decon", "decon-win", "decon-wincon",
++		    "dqe-edma", "dpp-dma-a", "dpp-dma-b",
++		    "sysmmu0", "sysmmu1", "sysmmu2", "sysmmu3", "wdt-cl0", "wdt-cl1";
++};
+diff --git a/arch/arm64/boot/dts/exynos/exynos2200-b0s-native.dts b/arch/arm64/boot/dts/exynos/exynos2200-b0s-native.dts
+index 5205fe1c1..aa4985b6f 100644
+--- a/arch/arm64/boot/dts/exynos/exynos2200-b0s-native.dts
++++ b/arch/arm64/boot/dts/exynos/exynos2200-b0s-native.dts
+@@ -26,3 +26,5 @@ reserved-memory {
+ #include "exynos2200-b0s-sboot-stubs.dtsi"
+ #include "exynos2200-b0s-native-cells.dtsi"
+ #include "exynos2200-b0s-native-rmem.dtsi"
++#include "exynos2200-b0s-native-reboot.dtsi"
++#include "exynos2200-b0s-native-wdt.dtsi"
+diff --git a/drivers/soc/samsung/kx-b0s-boot.c b/drivers/soc/samsung/kx-b0s-boot.c
+old mode 100755
+new mode 100644
+index 0b3e7c85c..0c6f6d420
+--- a/drivers/soc/samsung/kx-b0s-boot.c
++++ b/drivers/soc/samsung/kx-b0s-boot.c
+@@ -147,6 +147,11 @@ static int __init kx_b0s_pmic(void)
+ 			pr_err("kx-b0s: pmic %s read failed (%d) - skipped\n", rl->name, ret);
+ 			continue;
+ 		}
++		if ((en & 0xc0) == 0xc0) {
++			pr_info("kx-b0s: pmic %-14s sid%u %#04x: %#04x already ON\n", rl->name, rl->sid, rl->en, en);
++			on++;
++			continue;
++		}
+ 		if ((en & 0x3f) != rl->low || (rl->vreg && vs != rl->vval)) {
+ 			pr_err("kx-b0s: pmic %s en=%#04x vsel=%#04x differs from Android - NOT written\n",
+ 			       rl->name, en, vs);
+@@ -175,6 +180,81 @@ static int __init kx_b0s_pmic(void)
+ }
+ subsys_initcall(kx_b0s_pmic);
+ 
++/* ------------------------------------------------------------------ watchdogs (native) */
++/*
++ * Natively S-Boot leaves both cluster watchdogs armed (k1b244: WDT0 WTCON 0x1B739 = enabled + reset,
++ * ~1100 ticks/s from 0xFEC2 -> reset after ~50 s). Under kexec the host driver had already stopped them.
++ * WTCON bit5 = enable, bit2 = interrupt, bit0 = reset.
++ */
++static int __init kx_b0s_stop_wdt(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, KX_COMPAT);
++	static const char * const names[] = { "wdt-cl0", "wdt-cl1" };
++	void __iomem *w;
++	u32 before;
++	int i;
++
++	if (!np)
++		return 0;
++	if (!of_property_read_bool(np, "samsung,stop-watchdogs"))
++		goto put;
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		w = kx_map(np, names[i], NULL);
++		if (!w)
++			continue;
++		before = readl(w);
++		writel(before & ~(BIT(5) | BIT(2) | BIT(0)), w);
++		pr_info("kx-b0s: %s WTCON %#010x -> %#010x\n", names[i], before, readl(w));
++		iounmap(w);
++	}
++put:
++	of_node_put(np);
++	return 0;
++}
++arch_initcall(kx_b0s_stop_wdt);
++
++/* ------------------------------------------------------------------ reboot request -> normal */
++/*
++ * S-Boot picks the next boot from PMU scratch registers written by Samsung's reboot drivers
++ * (offsets from the live DT nodes exynos-reboot / sec-reboot, values from their code):
++ *   +0x808 magic-inform   0x12345670 | reason  (0 = normal/unknown, 4 = recovery, 1 = download ...)
++ *   +0x810 reboot-cmd     4 = recovery, 3 = other command, untouched on a plain reboot
++ * Entering this kernel through "reboot recovery" leaves both on recovery and our own resets never
++ * rewrite them, so every reset re-entered the recovery partition. Write what a plain "reboot" writes.
++ */
++#define PMU_SEC_MAGIC_INFORM	0x808
++#define PMU_REBOOT_CMD		0x810
++#define SEC_RESET_REASON_NORMAL	0x12345670
++
++static int __init kx_b0s_reboot_normal(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, KX_COMPAT);
++	struct regmap *pmu;
++	u32 m0 = 0, c0 = 0, m1 = 0, c1 = 0;
++
++	if (!np)
++		return 0;
++	if (!of_property_read_bool(np, "samsung,reboot-normal"))
++		goto put;
++	pmu = syscon_regmap_lookup_by_phandle(np, "samsung,pmu-syscon");
++	if (IS_ERR(pmu)) {
++		pr_err("kx-b0s: reboot-normal: no pmu syscon\n");
++		goto put;
++	}
++	regmap_read(pmu, PMU_SEC_MAGIC_INFORM, &m0);
++	regmap_read(pmu, PMU_REBOOT_CMD, &c0);
++	regmap_write(pmu, PMU_SEC_MAGIC_INFORM, SEC_RESET_REASON_NORMAL);
++	regmap_write(pmu, PMU_REBOOT_CMD, 0);
++	regmap_read(pmu, PMU_SEC_MAGIC_INFORM, &m1);
++	regmap_read(pmu, PMU_REBOOT_CMD, &c1);
++	pr_info("kx-b0s: reboot request was magic=%#010x cmd=%#x -> now magic=%#010x cmd=%#x (next reset boots Android)\n",
++		m0, c0, m1, c1);
++put:
++	of_node_put(np);
++	return 0;
++}
++subsys_initcall(kx_b0s_reboot_normal);
++
+ /* ------------------------------------------------------------------ DPU -> simple-framebuffer */
+ #define PMU_PD_DPUB_STATUS	0x2084
+ #define PMU_PD_DPUF_STATUS	0x2104
+@@ -293,14 +373,21 @@ static int __init kx_b0s_dpu(void)
+ 	writel(fb_h, d + 0x14);
+ 	writel(0, d + 0x18);
+ 	writel((fb_h << 16) | fb_w, d + 0x1C);
+-	writel(FB_IOVA, d + 0x40);
++	/* sysmmu CTRL (offset 0; never read +0xC) bit0 = translation enabled */
++	if (readl(mmu[0]) & 1) {
++		writel(FB_IOVA, d + 0x40);
++	} else {
++		writel((u32)fb, d + 0x40);
++		pr_info("kx-b0s: dpu sysmmu in bypass (CTRL %#x) - layer reads PA %pa directly\n", readl(mmu[0]), &fb);
++	}
+ 	writel(0x0FFB0001, d + 0x04);
+ 	writel(0x00FF0100, win + w * 0x1000 + 0x4);
+ 	writel(((u32)ch << 4) | 1, wincon + w * 0x1000);
+ 	writel(0x00FF0000, decon + 0x224);
+ 	writel(0, decon + 0x228);
+ 	writel(0x9000FFFF, decon + 0x50);
+-	writel(readl(decon + 0x30) & ~(1 << 4), decon + 0x30);
++	/* TRIG_CON: unmask (bit4) and enable (bit0) the TE trigger - S-Boot leaves it disabled (0x3060) */
++	writel((readl(decon + 0x30) & ~(1 << 4)) | 1, decon + 0x30);
+ 	mdelay(200);
+ 	pr_info("kx-b0s: dpu ON win%d ch%d frame=%u irq=%08x mmuint=%08x/%08x/%08x/%08x (DATA_PATH_CON %08x)\n",
+ 		w, ch, readl(decon + 0x4), readl(d + 0x4), readl(mmu[0] + 0x60), readl(mmu[1] + 0x60),
+-- 
+2.53.0
+

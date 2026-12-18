@@ -1,0 +1,165 @@
+From ff21c60716c37db990e32e6fe0347a5323b91caf Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:08 +0000
+Subject: [PATCH 13/17] arm64: dts: exynos2200: add the b0s touch SPI and
+ MAX77705 I2C buses
+
+ - USI02 (PERIC2) in SPI mode with the STM touch controller;
+ - USI CMGP0 in I2C mode with the MAX77705 fuel gauge (0x36), charger (0x69)
+   and PMIC (0x66).
+
+Node layout and clocks follow upstream exynos2200.dtsi (6.18).
+
+The gauge uses the mainline max17042 driver. maxim,rsns-microohm is required:
+without it the driver rewrites the learned battery model at probe. The gauge
+has no interrupt because its line is shared with the charger and USB-PD and
+stays asserted while nothing services them. The charger has a private
+compatible so that no driver which rewrites its configuration can bind.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ arch/arm64/boot/dts/exynos/exynos2200.dtsi | 106 ++++++++++++++++++++-
+ 1 file changed, 105 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos2200.dtsi b/arch/arm64/boot/dts/exynos/exynos2200.dtsi
+index 6b5ac02d0..460c6614f 100644
+--- a/arch/arm64/boot/dts/exynos/exynos2200.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos2200.dtsi
+@@ -7,6 +7,8 @@
+ 
+ #include <dt-bindings/clock/samsung,exynos2200-cmu.h>
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/soc/samsung,exynos-usi.h>
+ 
+ / {
+ 	compatible = "samsung,exynos2200";
+@@ -25,6 +27,8 @@ aliases {
+ 		pinctrl6 = &pinctrl_peric1;
+ 		pinctrl7 = &pinctrl_peric2;
+ 		pinctrl8 = &pinctrl_vts;
++		spi2 = &spi_2;
++		i2c24 = &hsi2c_24;
+ 	};
+ 
+ 	xtcxo: clock-1 {
+@@ -471,7 +475,8 @@ cmu_cmgp: clock-controller@14e00000 {
+ 
+ 		syscon_cmgp: syscon@14e20000 {
+ 			compatible = "samsung,exynos2200-cmgp-sysreg", "syscon";
+-			reg = <0x0 0x14e20000 0x0 0x2000>;
++			/* 0x10000 as upstream: the USI_CMGP0 SW_CONF register is at +0x2000 */
++			reg = <0x0 0x14e20000 0x0 0x10000>;
+ 		};
+ 
+ 		pinctrl_cmgp: pinctrl@14e30000 {
+@@ -542,6 +547,105 @@ cmu_top: clock-controller@1a320000 {
+ 			clocks = <&xtcxo>;
+ 			clock-names = "oscclk";
+ 		};
++		/* USI CMGP0 in I2C mode: hsi2c_24 carries the MAX77705 PMIC/charger/gauge at 0x66.
++		 * Node layout, clocks and sysreg offset per upstream exynos2200.dtsi (linux-6.18,
++		 * usi_cmgp0); child reg 0xc0 so it does not overlap the USI registers at +0xc0. */
++		usi_cmgp0: usi@14f000c0 {
++			compatible = "samsung,exynos2200-usi", "samsung,exynos850-usi";
++			reg = <0x0 0x14f000c0 0x0 0x20>;
++			ranges;
++			#address-cells = <2>;
++			#size-cells = <2>;
++			clocks = <&cmu_cmgp CLK_MOUT_CMGP_CLKALIVE_NOC_USER>,
++				 <&cmu_cmgp CLK_DOUT_CMGP_USI0>;
++			clock-names = "pclk", "ipclk";
++			samsung,mode = <USI_MODE_I2C>;
++			samsung,sysreg = <&syscon_cmgp 0x2000>;
++			status = "okay";
++
++			hsi2c_24: i2c@14f00000 {
++				compatible = "samsung,exynosautov9-hsi2c";
++				reg = <0x0 0x14f00000 0x0 0xc0>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++				clocks = <&cmu_cmgp CLK_DOUT_CMGP_USI0>,
++					 <&cmu_cmgp CLK_MOUT_CMGP_CLKALIVE_NOC_USER>;
++				clock-names = "hsi2c", "hsi2c_pclk";
++				interrupts = <GIC_SPI 175 IRQ_TYPE_LEVEL_HIGH 0>;
++				pinctrl-0 = <&hsi2c24_bus>;
++				pinctrl-names = "default";
++				clock-frequency = <400000>;
++				status = "okay";
++
++				/* gauge on its own address (k1b259f: RepSOC/Temp/VCell match Android) */
++				fuel_gauge: fuel-gauge@36 {
++					compatible = "maxim,max77705-battery";
++					reg = <0x36>;
++					/* No interrupt: gpa0-0 is the MAX77705 top-level INTB shared with the charger and
++					 * USB-PD; unserviced it stays asserted (k1b259q/260e: ~2,200 IRQ/s).  Poll instead. */
++					/* Samsung fuelgauge,fg_resistor = <5>: Rsense = 10 mOhm / 5.  Required: without it
++					 * max17042_battery rewrites CGAIN/MiscCFG/LearnCFG at probe. */
++					maxim,rsns-microohm = <2000>;
++				};
++
++				/* charger: READ-ONLY status (kxchgstat); a private compatible so the mainline
++				 * max77705-charger, whose probe rewrites the configuration, never binds here */
++				charger@69 {
++					compatible = "kx,max77705-charger-status";
++					reg = <0x69>;
++				};
++
++				/* needs CONFIG_MFD_MAX77705; not used by the tested configuration */
++				pmic_if: pmic@66 {
++					compatible = "maxim,max77705";
++					reg = <0x66>;
++					interrupt-parent = <&gpa0>;
++					interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
++				};
++			};
++		};
++
++		/* USI02 (PERIC2) in SPI mode: clock domain and sysreg offset per
++		 * upstream exynos2200.dtsi (linux-6.18, usi2@11d400c0). */
++		usi2: usi@11d400c0 {
++			compatible = "samsung,exynos2200-usi", "samsung,exynos850-usi";
++			reg = <0x0 0x11d400c0 0x0 0x20>;
++			ranges;
++			#address-cells = <2>;
++			#size-cells = <2>;
++			clocks = <&cmu_peric2 CLK_MOUT_PERIC2_NOC_USER>,
++				 <&cmu_peric2 CLK_DOUT_PERIC2_USI02>;
++			clock-names = "pclk", "ipclk";
++			samsung,mode = <USI_MODE_SPI>;
++			samsung,sysreg = <&syscon_peric2 0x2010>;
++			status = "okay";
++
++			spi_2: spi@11d40000 {
++				/* exynos2200 port config (spi-s3c64xx): 256 B FIFO, 32-bit FIFO access, 2 clocks.
++				 * (k1b259: gs101's fixed 64 B FIFO broke the IRQ path for transfers > 32 B) */
++				compatible = "samsung,exynos2200-spi";
++				/* 0xc0, not 0x1000: the USI wrapper registers at +0xc0 belong to the parent */
++				reg = <0x0 0x11d40000 0x0 0xc0>;
++				interrupts = <GIC_SPI 708 IRQ_TYPE_LEVEL_HIGH 0>;
++				clocks = <&cmu_peric2 CLK_MOUT_PERIC2_NOC_USER>,
++					 <&cmu_peric2 CLK_DOUT_PERIC2_USI02>;
++				clock-names = "spi", "spi_busclk0";
++				pinctrl-0 = <&spi2_bus &spi2_cs>;
++				pinctrl-names = "default";
++				cs-gpios = <&gpp2 3 GPIO_ACTIVE_LOW>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++				status = "okay";
++
++				touch@0 {
++					compatible = "stm,stm_ts_spi";
++					reg = <0>;
++					spi-max-frequency = <10000000>;
++					status = "okay";
++				};
++			};
++		};
++
+ 	};
+ 
+ 	timer {
+-- 
+2.53.0
+

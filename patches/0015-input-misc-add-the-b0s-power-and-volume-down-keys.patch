@@ -1,0 +1,266 @@
+From 495a6ea2075a102d9b022742675b39ac4bfb5eab Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:10 +0000
+Subject: [PATCH 15/17] input: misc: add the b0s power and volume-down keys
+
+The two keys are wired to the S2MPS25 PMIC. Poll its STATUS1 register over
+ACPM and report them. PMIC registers are only read.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ drivers/input/misc/Kconfig            |   8 +
+ drivers/input/misc/Makefile           |   1 +
+ drivers/input/misc/kx_b0s_pmic_keys.c | 214 ++++++++++++++++++++++++++
+ 3 files changed, 223 insertions(+)
+ create mode 100644 drivers/input/misc/kx_b0s_pmic_keys.c
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 0fb21c99a..972e620de 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -961,4 +961,12 @@ config INPUT_STPMIC1_ONKEY
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called stpmic1_onkey.
+ 
++config INPUT_KX_B0S_PMIC_KEYS
++	tristate "b0s POWER / VOLUME DOWN keys from the S2MPS25 over ACPM"
++	depends on ARCH_EXYNOS && OF
++	help
++	  Polls the S2MPS25 STATUS1 register (read-only) over the ACPM mailbox
++	  described by the samsung,b0s-kexec-boot node and reports KEY_POWER
++	  and KEY_VOLUMEDOWN.
++
+ endif
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index d468c8140..92156e3c5 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -92,3 +92,4 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
++obj-$(CONFIG_INPUT_KX_B0S_PMIC_KEYS)	+= kx_b0s_pmic_keys.o
+diff --git a/drivers/input/misc/kx_b0s_pmic_keys.c b/drivers/input/misc/kx_b0s_pmic_keys.c
+new file mode 100644
+index 000000000..a41078b5c
+--- /dev/null
++++ b/drivers/input/misc/kx_b0s_pmic_keys.c
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * kxpmickeys - POWER and VOLUME DOWN keys on b0s native 6.17, from the S2MPS25 PMIC over ACPM.
++ *
++ * Mapped live on k1b259g (logs\k1b259\keys-watch-split.txt), ACPM PMIC type 5, sid 0:
++ *   STATUS1 (0x10): bit 0 = POWER pressed, bit 4 = VOLUME DOWN pressed (idle value 0x02)
++ *   INT1 (0x00) bit1/bit0 = power press/release, bit6 = 1 s hold; INT3 (0x02) bit7/bit6 = voldown press/release
++ * All PMIC interrupts are masked (INTxM = 0xff), so this polls STATUS1 read-only every <poll_ms>.
++ * No PMIC register is ever written.  ACPM protocol and DT node as kx-b0s-boot.c.
++ */
++#include <linux/delay.h>
++#include <linux/input.h>
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/workqueue.h>
++
++#define INITDATA	0xF800
++#define MBOX_INTGR0	0x08
++#define ACPM_CH		2
++#define PMIC_TYPE	5
++#define PMIC_SID	0
++#define REG_STATUS1	0x10
++#define ST_POWER	BIT(0)
++#define ST_VOLDOWN	BIT(4)
++
++static uint poll_ms = 30;
++module_param(poll_ms, uint, 0444);
++static int debug;
++module_param(debug, int, 0644);
++
++static void __iomem *sram, *mbox;
++static resource_size_t sram_sz;
++static u32 qlen, mlen, txr, txf, txb, rxr, rxf, rxb;
++static u8 seq = 20;
++static DEFINE_MUTEX(acpm_lock);
++static struct input_dev *idev;
++static struct delayed_work poll_work;
++static u8 last = 0x02;
++static ulong reads, errs, presses;
++module_param(reads, ulong, 0444);
++module_param(errs, ulong, 0444);
++module_param(presses, ulong, 0444);
++
++static void __iomem *kmap(struct device_node *np, const char *name, resource_size_t *sz)
++{
++	struct resource r;
++	int i = of_property_match_string(np, "reg-names", name);
++
++	if (i < 0 || of_address_to_resource(np, i, &r))
++		return NULL;
++	if (sz)
++		*sz = resource_size(&r);
++	return ioremap(r.start, resource_size(&r));
++}
++
++static int acpm_read(u8 reg, u8 *val)
++{
++	void __iomem *qf = sram + rxf, *qb = sram + rxb;
++	void __iomem *rr = sram + txr, *rf = sram + txf, *rb = sram + txb;
++	u32 cmd[4] = { 0 }, front, r, f, w0, w1;
++	ktime_t to;
++	int ret = -ETIMEDOUT;
++
++	mutex_lock(&acpm_lock);
++	if (++seq >= 64)
++		seq = 1;
++	cmd[0] = ((u32)seq << 16) | ((u32)PMIC_TYPE << 8) | reg;
++	cmd[1] = ((u32)PMIC_SID << 24);		/* read only */
++	cmd[3] = (u32)ktime_to_ms(ktime_get());
++	front = readl(qf);
++	__iowrite32_copy(qb + mlen * front, cmd, 4);
++	writel((front + 1) % qlen, qf);
++	writel(BIT(ACPM_CH) << 16, mbox + MBOX_INTGR0);
++	to = ktime_add_ms(ktime_get(), 50);
++	do {
++		r = readl(rr);
++		f = readl(rf);
++		while (r != f) {
++			w0 = readl(rb + mlen * r);
++			w1 = readl(rb + mlen * r + 4);
++			r = (r + 1) % qlen;
++			writel(r, rr);
++			if (((w0 >> 16) & 0x3f) == seq) {
++				*val = (w1 >> 8) & 0xff;
++				ret = (w1 >> 24) & 0xff;
++				goto out;
++			}
++		}
++		udelay(20);
++	} while (ktime_before(ktime_get(), to));
++out:
++	mutex_unlock(&acpm_lock);
++	return ret;
++}
++
++static void poll_fn(struct work_struct *w)
++{
++	u8 st = 0;
++
++	reads++;
++	if (acpm_read(REG_STATUS1, &st)) {
++		errs++;
++		goto again;
++	}
++	if ((st ^ last) & (ST_POWER | ST_VOLDOWN)) {
++		if ((st ^ last) & ST_POWER) {
++			input_report_key(idev, KEY_POWER, !!(st & ST_POWER));
++			if (st & ST_POWER)
++				presses++;
++		}
++		if ((st ^ last) & ST_VOLDOWN) {
++			input_report_key(idev, KEY_VOLUMEDOWN, !!(st & ST_VOLDOWN));
++			if (st & ST_VOLDOWN)
++				presses++;
++		}
++		input_sync(idev);
++		if (debug)
++			pr_info("kxpmickeys: status %02x -> %02x (power %d, voldown %d)\n", last, st,
++				!!(st & ST_POWER), !!(st & ST_VOLDOWN));
++	}
++	last = st;
++again:
++	schedule_delayed_work(&poll_work, msecs_to_jiffies(poll_ms));
++}
++
++
++static int __init kxpmickeys_init(void)
++{
++	struct device_node *np;
++	u32 chans, nch, i;
++	void __iomem *c;
++	u8 st;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "samsung,b0s-kexec-boot");
++	if (!np)
++		return -ENODEV;
++	sram = kmap(np, "acpm-sram", &sram_sz);
++	mbox = kmap(np, "apm-mbox", NULL);
++	of_node_put(np);
++	if (!sram || !mbox) {
++		ret = -ENOMEM;
++		goto err;
++	}
++	chans = readl(sram + INITDATA + 8);
++	nch = readl(sram + INITDATA + 24);
++	if (!chans || chans >= sram_sz || nch > 32 || ACPM_CH >= nch) {
++		ret = -EIO;
++		goto err;
++	}
++	for (i = 0; i < nch; i++) {
++		c = sram + chans + i * 72;
++		if (readl(c) != ACPM_CH)
++			continue;
++		rxr = readl(c + 16); rxf = readl(c + 20); rxb = readl(c + 24);
++		txr = readl(c + 40); txf = readl(c + 44); txb = readl(c + 48);
++		qlen = readl(c + 52); mlen = readl(c + 56);
++		break;
++	}
++	if (!qlen || qlen > 64 || mlen < 16 || mlen > 64 || rxb >= sram_sz || txb >= sram_sz) {
++		ret = -EIO;
++		goto err;
++	}
++	ret = acpm_read(REG_STATUS1, &st);
++	if (ret) {
++		pr_err("kxpmickeys: STATUS1 read failed %d\n", ret);
++		ret = -EIO;
++		goto err;
++	}
++	last = st;
++
++	idev = input_allocate_device();
++	if (!idev) {
++		ret = -ENOMEM;
++		goto err;
++	}
++	idev->name = "s2mps25-keys";
++	idev->phys = "acpm/pmic-type5-status1";
++	input_set_capability(idev, EV_KEY, KEY_POWER);
++	input_set_capability(idev, EV_KEY, KEY_VOLUMEDOWN);
++	ret = input_register_device(idev);
++	if (ret) {
++		input_free_device(idev);
++		goto err;
++	}
++	INIT_DELAYED_WORK(&poll_work, poll_fn);
++	schedule_delayed_work(&poll_work, msecs_to_jiffies(poll_ms));
++	pr_info("kxpmickeys: POWER + VOLUME DOWN from PMIC STATUS1 (now %02x), polling every %u ms\n",
++		st, poll_ms);
++	return 0;
++err:
++	if (mbox)
++		iounmap(mbox);
++	if (sram)
++		iounmap(sram);
++	return ret;
++}
++
++static void __exit kxpmickeys_exit(void)
++{
++	cancel_delayed_work_sync(&poll_work);
++	input_unregister_device(idev);
++	iounmap(mbox);
++	iounmap(sram);
++}
++
++module_init(kxpmickeys_init);
++module_exit(kxpmickeys_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("b0s POWER/VOLUME DOWN keys from the S2MPS25 over ACPM (read-only poll)");
+-- 
+2.53.0
+

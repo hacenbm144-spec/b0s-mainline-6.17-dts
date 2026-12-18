@@ -1,0 +1,265 @@
+From 2c5d2e7e62606315dcfbd002cfcda48857a58505 Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:12 +0000
+Subject: [PATCH 17/17] thermal: samsung: add Exynos 2200 temperature zones
+
+Read the two TMU blocks (16 probes each, two-point trimming) and register
+a CPU and an SoC thermal zone plus hwmon channels. The TMU is only read.
+
+The ACPM firmware does not run its thermal policy on a native boot, so the
+critical trip (110 C, orderly power-off) is the overheat protection there.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ drivers/thermal/samsung/Kconfig             |   7 +
+ drivers/thermal/samsung/Makefile            |   1 +
+ drivers/thermal/samsung/kx_exynos2200_tmu.c | 212 ++++++++++++++++++++
+ 3 files changed, 220 insertions(+)
+ create mode 100644 drivers/thermal/samsung/kx_exynos2200_tmu.c
+
+diff --git a/drivers/thermal/samsung/Kconfig b/drivers/thermal/samsung/Kconfig
+index f4eff5a41..14ff8a302 100644
+--- a/drivers/thermal/samsung/Kconfig
++++ b/drivers/thermal/samsung/Kconfig
+@@ -9,3 +9,10 @@ config EXYNOS_THERMAL
+ 	  the TMU, reports temperature and handles cooling action if defined.
+ 	  This driver uses the Exynos core thermal APIs and TMU configuration
+ 	  data from the supported SoCs.
++
++config KX_EXYNOS2200_TMU
++	tristate "Exynos 2200 TMU temperatures and overheat zones (b0s, read-only)"
++	depends on ARCH_EXYNOS && HWMON && THERMAL
++	help
++	  Reads both Exynos 2200 TMU blocks (hwmon exynos2200_tmu) and registers
++	  cpu-thermal / soc-thermal zones with hot and critical (power-off) trips.
+diff --git a/drivers/thermal/samsung/Makefile b/drivers/thermal/samsung/Makefile
+index f13940715..a9a8ca1d8 100644
+--- a/drivers/thermal/samsung/Makefile
++++ b/drivers/thermal/samsung/Makefile
+@@ -4,3 +4,4 @@
+ #
+ obj-$(CONFIG_EXYNOS_THERMAL)			+= exynos_thermal.o
+ exynos_thermal-y				:= exynos_tmu.o
++obj-$(CONFIG_KX_EXYNOS2200_TMU)	+= kx_exynos2200_tmu.o
+diff --git a/drivers/thermal/samsung/kx_exynos2200_tmu.c b/drivers/thermal/samsung/kx_exynos2200_tmu.c
+new file mode 100644
+index 000000000..4a2591859
+--- /dev/null
++++ b/drivers/thermal/samsung/kx_exynos2200_tmu.c
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * kxtmu - read-only temperatures from the two Exynos 2200 TMU blocks on b0s native 6.17.
++ *
++ * Vendor DT: samsung,exynos-tmu-v2; BIG/MID/LITTLE @0x10070000, G3D/ISP/NPU/CP @0x10080000.
++ * Layout found live, 16 probes per block:
++ *   TRIMINFO(p)  = 0x10 + 4*p : bits[8:0] code at 25 C, bits[17:9] code at 85 C
++ *   CURTEMP(p)   = 0x84 + 2*p : 16-bit halfword, bits[8:0] current code (probe 0 = low half of 0x84)
++ *   T = 25 + (code - t25) * 60 / (t85 - t25)    (two-point trimming)
++ * Nothing is written to the TMU.  hwmon temp1 = cpu block max, temp2 = soc block max, temp3.. = probes.
++ *
++ * Thermal zones "cpu-thermal" / "soc-thermal" (block max, polled every <poll_ms>):
++ *   hot      <hot_mc>  (default 105 C): warning only
++ *   critical <crit_mc> (default 110 C): thermal core -> orderly power-off (hw protection)
++ * Vendor zones top out at a "hot" trip of 115 C and leave the last line to ACPM firmware, which
++ * does not run its policy on a native boot, so this is the only overheat protection there.
++ */
++#include <linux/err.h>
++#include <linux/hwmon.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++#define NPROBE		16
++#define NBLK		2
++#define NCH		(2 + NBLK * NPROBE)
++
++static const phys_addr_t blk_pa[NBLK] = { 0x10070000, 0x10080000 };
++static const char * const blk_name[NBLK] = { "cpu", "soc" };
++static void __iomem *blk[NBLK];
++static struct platform_device *pdev;
++static char labels[NCH][16];
++
++static int hot_mc = 105000;
++module_param(hot_mc, int, 0444);
++static int crit_mc = 110000;
++module_param(crit_mc, int, 0444);
++static uint poll_ms = 1000;
++module_param(poll_ms, uint, 0444);
++static uint hot_hits;
++module_param(hot_hits, uint, 0444);
++static struct thermal_zone_device *tz[NBLK];
++static int tz_id[NBLK] = { 0, 1 };
++
++static int probe_mc(int b, int p, long *mc)
++{
++	u32 trim = readl(blk[b] + 0x10 + 4 * p);
++	u16 code = readw(blk[b] + 0x84 + 2 * p) & 0x1ff;
++	int t25 = trim & 0x1ff, t85 = (trim >> 9) & 0x1ff;
++
++	if (!t25 || t85 <= t25 || !code || code == 0x1ff)
++		return -ENODATA;
++	*mc = 25000 + (long)(code - t25) * 60000 / (t85 - t25);
++	return 0;
++}
++
++static int blk_max(int b, long *mc)
++{
++	long best = LONG_MIN, v;
++	int p, ok = 0;
++
++	for (p = 0; p < NPROBE; p++)
++		if (!probe_mc(b, p, &v)) {
++			ok = 1;
++			if (v > best)
++				best = v;
++		}
++	if (!ok)
++		return -ENODATA;
++	*mc = best;
++	return 0;
++}
++
++static int tz_get_temp(struct thermal_zone_device *z, int *temp)
++{
++	int b = *(int *)thermal_zone_device_priv(z);
++	long v;
++	int ret = blk_max(b, &v);
++
++	if (!ret)
++		*temp = v;
++	return ret;
++}
++
++static void tz_hot(struct thermal_zone_device *z)
++{
++	int b = *(int *)thermal_zone_device_priv(z);
++
++	hot_hits++;
++	pr_warn_ratelimited("kxtmu: %s HOT trip (%d mC) crossed\n", blk_name[b], hot_mc);
++}
++
++static const struct thermal_zone_device_ops tz_ops = {
++	.get_temp = tz_get_temp,
++	.hot = tz_hot,
++};
++
++static umode_t kx_visible(const void *d, enum hwmon_sensor_types t, u32 attr, int ch)
++{
++	return 0444;
++}
++
++static int kx_read(struct device *dev, enum hwmon_sensor_types t, u32 attr, int ch, long *val)
++{
++	if (attr != hwmon_temp_input)
++		return -EOPNOTSUPP;
++	if (ch < NBLK)
++		return blk_max(ch, val);
++	ch -= NBLK;
++	return probe_mc(ch / NPROBE, ch % NPROBE, val);
++}
++
++static int kx_read_string(struct device *dev, enum hwmon_sensor_types t, u32 attr, int ch,
++			  const char **str)
++{
++	*str = labels[ch];
++	return 0;
++}
++
++static const struct hwmon_ops kx_ops = {
++	.is_visible = kx_visible,
++	.read = kx_read,
++	.read_string = kx_read_string,
++};
++
++static u32 temp_cfg[NCH + 1];
++static struct hwmon_channel_info temp_info = { .type = hwmon_temp, .config = temp_cfg };
++static const struct hwmon_channel_info *kx_info[] = { &temp_info, NULL };
++static const struct hwmon_chip_info kx_chip = { .ops = &kx_ops, .info = kx_info };
++
++static int __init kxtmu_init(void)
++{
++	struct device *hw;
++	long v;
++	int b, i, ret;
++
++	for (b = 0; b < NBLK; b++) {
++		blk[b] = ioremap(blk_pa[b], 0x100);
++		if (!blk[b]) {
++			ret = -ENOMEM;
++			goto err;
++		}
++	}
++	for (i = 0; i < NCH; i++) {
++		temp_cfg[i] = HWMON_T_INPUT | HWMON_T_LABEL;
++		if (i < NBLK)
++			snprintf(labels[i], sizeof(labels[i]), "%s_max", blk_name[i]);
++		else
++			snprintf(labels[i], sizeof(labels[i]), "%s_p%d", blk_name[(i - NBLK) / NPROBE],
++				 (i - NBLK) % NPROBE);
++	}
++	pdev = platform_device_register_simple("kxtmu", -1, NULL, 0);
++	if (IS_ERR(pdev)) {
++		ret = PTR_ERR(pdev);
++		goto err;
++	}
++	hw = devm_hwmon_device_register_with_info(&pdev->dev, "exynos2200_tmu", NULL, &kx_chip, NULL);
++	if (IS_ERR(hw)) {
++		ret = PTR_ERR(hw);
++		platform_device_unregister(pdev);
++		goto err;
++	}
++	for (b = 0; b < NBLK; b++)
++		if (!blk_max(b, &v))
++			pr_info("kxtmu: %s max %ld.%03ld C\n", blk_name[b], v / 1000, abs(v % 1000));
++
++	if (hot_mc >= crit_mc || crit_mc > 115000 || hot_mc < 30000)
++		hot_mc = 105000, crit_mc = 110000;
++	for (b = 0; b < NBLK; b++) {
++		struct thermal_trip trips[2] = {
++			{ .temperature = hot_mc, .hysteresis = 2000, .type = THERMAL_TRIP_HOT },
++			{ .temperature = crit_mc, .hysteresis = 0, .type = THERMAL_TRIP_CRITICAL },
++		};
++		char name[16];
++
++		snprintf(name, sizeof(name), "%s-thermal", blk_name[b]);
++		tz[b] = thermal_zone_device_register_with_trips(name, trips, 2, &tz_id[b], &tz_ops,
++								NULL, 0, poll_ms);
++		if (IS_ERR(tz[b])) {
++			pr_err("kxtmu: %s zone failed %ld\n", name, PTR_ERR(tz[b]));
++			tz[b] = NULL;
++			continue;
++		}
++		thermal_zone_device_enable(tz[b]);
++	}
++	pr_info("kxtmu: zones cpu/soc-thermal: hot %d mC, critical %d mC (power-off), poll %u ms\n",
++		hot_mc, crit_mc, poll_ms);
++	return 0;
++err:
++	for (b = 0; b < NBLK; b++)
++		if (blk[b])
++			iounmap(blk[b]);
++	return ret;
++}
++
++static void __exit kxtmu_exit(void)
++{
++	int b;
++
++	for (b = 0; b < NBLK; b++)
++		if (tz[b])
++			thermal_zone_device_unregister(tz[b]);
++	platform_device_unregister(pdev);
++	for (b = 0; b < NBLK; b++)
++		iounmap(blk[b]);
++}
++
++module_init(kxtmu_init);
++module_exit(kxtmu_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("b0s Exynos 2200 TMU temperatures (read-only, hwmon)");
+-- 
+2.53.0
+

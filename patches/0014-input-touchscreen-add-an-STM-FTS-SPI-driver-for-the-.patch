@@ -1,0 +1,391 @@
+From c1aa630c6b1939922c0b31c863f66d23b05b6633 Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:09 +0000
+Subject: [PATCH 14/17] input: touchscreen: add an STM FTS SPI driver for the
+ b0s
+
+Minimal multitouch driver for the STMicro FTS controller of the S22 Ultra.
+Mainline's stmfts driver is I2C only and uses another protocol. The command
+and event formats were taken from the GPL vendor driver in the LineageOS
+kernel (drivers/input/sec_input/stm); the code is new.
+
+Turn on the two touch rails (LDO28, LDO17s) with the other b0s rails.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ drivers/input/touchscreen/Kconfig      |   7 +
+ drivers/input/touchscreen/Makefile     |   1 +
+ drivers/input/touchscreen/stmfts_b0s.c | 320 +++++++++++++++++++++++++
+ drivers/soc/samsung/kx-b0s-boot.c      |   3 +
+ 4 files changed, 331 insertions(+)
+ create mode 100644 drivers/input/touchscreen/stmfts_b0s.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 196905162..8b82c6c29 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1402,4 +1402,11 @@ config TOUCHSCREEN_HIMAX_HX83112B
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called himax_hx83112b.
+ 
++config TOUCHSCREEN_STMFTS_B0S
++	tristate "STMicroelectronics FTS (b0s, SPI) touchscreen"
++	depends on SPI && OF
++	help
++	  Multitouch driver for the STM FTS controller (chip 0x4036) on the
++	  Samsung Galaxy S22 Ultra (b0s), using the vendor SPI framing.
++
+ endif
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index 97a025c6a..8569bb27b 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -118,3 +118,4 @@ obj-$(CONFIG_TOUCHSCREEN_IQS5XX)	+= iqs5xx.o
+ obj-$(CONFIG_TOUCHSCREEN_IQS7211)	+= iqs7211.o
+ obj-$(CONFIG_TOUCHSCREEN_ZINITIX)	+= zinitix.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX83112B)	+= himax_hx83112b.o
++obj-$(CONFIG_TOUCHSCREEN_STMFTS_B0S)	+= stmfts_b0s.o
+diff --git a/drivers/input/touchscreen/stmfts_b0s.c b/drivers/input/touchscreen/stmfts_b0s.c
+new file mode 100644
+index 000000000..372134bc3
+--- /dev/null
++++ b/drivers/input/touchscreen/stmfts_b0s.c
+@@ -0,0 +1,320 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * stmfts_b0s - minimal multitouch driver for the b0s STM FTS (chip 0x4036) on SPI, mainline 6.17.
++ *
++ * Protocol from LineageOS drivers/input/sec_input/stm/{stm_spi.c,stm_fn.c,stm_core.c,stm_reg.h}:
++ *   raw writes (A0 scan mode, FA reg write)       : tx as-is
++ *   command writes (everything else)               : C0 <cmd> <data...>
++ *   event read  (0x87 on SPI)                      : full duplex, tx 87 + pad, data at rx[2]
++ *   init: system reset FA 20 00 00 24 81 -> wait ready -> C0 30 61 00 (touch|palm|wet)
++ *         -> C0 13 (force cal) -> C0 62 (clear events) -> A0 00 01 (mutual+self scan)
++ *   event: 16 bytes; eid = b0[1:0] (0 = coordinate), tid = b0[5:2], action = b0[7:6]
++ *          (1 press, 2 move, 3 release); x = b1<<4 | b3>>4, y = b2<<4 | b3&0xf;
++ *          major b4, minor b5, z b6[5:0]; events left = b7[4:0]
++ *   IRQ: gpa1-2, level low (vendor IRQF_TRIGGER_LOW | IRQF_ONESHOT).
++ * Rails (LDO28 / LDO17s) are switched on at subsys_initcall by kx-b0s-boot.c; the probe waits
++ * until 1.5 s of uptime so the controller firmware has booted (async probe, boot not delayed).
++ */
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/interrupt.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/spi/spi.h>
++#include <linux/workqueue.h>
++
++#define EV_SZ		16
++#define MAX_EV		31
++#define MAX_SLOTS	10
++#define COORD_MAX	4095	/* vendor DT sec,max_coords = <0x1000 0x1000> */
++
++static int poll_ms;		/* 0 = IRQ on gpa1-2; >0 = poll period (fallback) */
++module_param(poll_ms, int, 0444);
++static int debug;
++module_param(debug, int, 0644);
++static char *irq_bank = "gpa1";
++module_param(irq_bank, charp, 0444);
++static int irq_pin = 2;
++module_param(irq_pin, int, 0444);
++
++struct fts {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct gpio_desc *irq_gpio;
++	int irq;
++	struct delayed_work poll;
++	struct mutex lock;
++	u8 tx[2 + EV_SZ * MAX_EV];
++	u8 rx[2 + EV_SZ * MAX_EV];
++	unsigned long irqs, events, rd_err, max_left;
++};
++
++static int fts_raw_write(struct fts *f, const u8 *buf, int len)
++{
++	return spi_write(f->spi, buf, len);
++}
++
++static int fts_cmd(struct fts *f, u8 cmd, const u8 *data, int len)
++{
++	u8 b[8] = { 0xC0, cmd };
++
++	if (len > 6)
++		return -EINVAL;
++	memcpy(b + 2, data, len);
++	return spi_write(f->spi, b, 2 + len);
++}
++
++/* read n events with opcode 0x87: tx 87 + padding, data at rx[2] */
++static int fts_read_events(struct fts *f, u8 *out, int n)
++{
++	struct spi_transfer t = { .tx_buf = f->tx, .rx_buf = f->rx, .len = 2 + EV_SZ * n };
++	int ret;
++
++	memset(f->tx, 0, t.len);
++	f->tx[0] = 0x87;
++	ret = spi_sync_transfer(f->spi, &t, 1);
++	if (!ret)
++		memcpy(out, f->rx + 2, EV_SZ * n);
++	return ret;
++}
++
++static void fts_report(struct fts *f, const u8 *e)
++{
++	int eid = e[0] & 3, tid = (e[0] >> 2) & 0xf, act = (e[0] >> 6) & 3;
++	int x = (e[1] << 4) | (e[3] >> 4), y = (e[2] << 4) | (e[3] & 0xf);
++	int major = e[4], minor = e[5], z = e[6] & 0x3f;
++	int ttype = (((e[6] >> 6) & 3) << 2) | ((e[7] >> 6) & 3);
++
++	if (eid != 0) {
++		if (debug)
++			dev_info(&f->spi->dev, "event %*ph\n", EV_SZ, e);
++		return;
++	}
++	if (tid >= MAX_SLOTS)
++		return;
++	if (debug)
++		dev_info(&f->spi->dev, "touch tid=%d act=%d x=%d y=%d maj=%d min=%d z=%d type=%d\n",
++			 tid, act, x, y, major, minor, z, ttype);
++	input_mt_slot(f->input, tid);
++	if (act == 1 || act == 2) {
++		input_mt_report_slot_state(f->input, MT_TOOL_FINGER, true);
++		input_report_abs(f->input, ABS_MT_POSITION_X, x);
++		input_report_abs(f->input, ABS_MT_POSITION_Y, y);
++		input_report_abs(f->input, ABS_MT_TOUCH_MAJOR, major);
++		input_report_abs(f->input, ABS_MT_TOUCH_MINOR, minor);
++		input_report_abs(f->input, ABS_MT_PRESSURE, z ? z : 1);
++	} else if (act == 3) {
++		input_mt_report_slot_inactive(f->input);
++	}
++}
++
++static void fts_handle(struct fts *f)
++{
++	u8 ev[EV_SZ * MAX_EV];
++	int left, i;
++
++	mutex_lock(&f->lock);
++	if (fts_read_events(f, ev, 1) || ev[0] == 0)
++		goto out;
++	left = ev[7] & 0x1f;
++	if (left > f->max_left)
++		f->max_left = left;
++	if (left > MAX_EV - 1) {
++		u8 clr = 0x62;
++
++		fts_cmd(f, clr, NULL, 0);
++		goto out;
++	}
++	/* one event per transfer: the controller pops one event per 0x87 read */
++	for (i = 1; i <= left; i++) {
++		if (fts_read_events(f, ev + EV_SZ * i, 1)) {
++			left = i - 1;
++			f->rd_err++;
++			break;
++		}
++	}
++	for (i = 0; i <= left; i++)
++		fts_report(f, ev + EV_SZ * i);
++	input_mt_sync_frame(f->input);
++	input_sync(f->input);
++	f->events += left + 1;
++out:
++	mutex_unlock(&f->lock);
++}
++
++static irqreturn_t fts_irq(int irq, void *data)
++{
++	struct fts *f = data;
++
++	f->irqs++;
++	fts_handle(f);
++	return IRQ_HANDLED;
++}
++
++static void fts_poll(struct work_struct *w)
++{
++	struct fts *f = container_of(to_delayed_work(w), struct fts, poll);
++
++	fts_handle(f);
++	schedule_delayed_work(&f->poll, msecs_to_jiffies(poll_ms));
++}
++
++static int fts_wait_ready(struct fts *f)
++{
++	u8 ev[EV_SZ];
++	int i;
++
++	for (i = 0; i < 50; i++) {
++		if (!fts_read_events(f, ev, 1) && ev[0]) {
++			if (debug)
++				dev_info(&f->spi->dev, "after reset: %*ph\n", EV_SZ, ev);
++			if (ev[0] == 0x03 || ev[0] == 0x43)
++				return 0;
++		}
++		msleep(10);
++	}
++	return -ETIMEDOUT;
++}
++
++static int fts_hw_init(struct fts *f)
++{
++	static const u8 reset[] = { 0xFA, 0x20, 0x00, 0x00, 0x24, 0x81 };
++	static const u8 scan[] = { 0xA0, 0x00, 0x01 };
++	const u8 tfunc[] = { 0x61, 0x00 };
++	int ret;
++
++	fts_raw_write(f, reset, sizeof(reset));
++	msleep(20);
++	ret = fts_wait_ready(f);
++	dev_info(&f->spi->dev, "controller ready: %d\n", ret);
++	fts_cmd(f, 0x30, tfunc, sizeof(tfunc));
++	msleep(10);
++	fts_cmd(f, 0x13, NULL, 0);	/* force calibration */
++	msleep(100);
++	fts_cmd(f, 0x62, NULL, 0);	/* clear all events */
++	msleep(10);
++	ret = fts_raw_write(f, scan, sizeof(scan));
++	dev_info(&f->spi->dev, "scan mode 0x01: %d\n", ret);
++	return 0;
++}
++
++static ssize_t stats_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct fts *f = spi_get_drvdata(to_spi_device(dev));
++	int lvl = f->irq_gpio ? gpiod_get_raw_value(f->irq_gpio) : -1;
++
++	return sysfs_emit(buf, "irqs=%lu events=%lu max_left=%lu rd_err=%lu irq_line=%d mode=%s\n",
++			  f->irqs, f->events, f->max_left, f->rd_err, lvl, poll_ms ? "poll" : "irq");
++}
++static DEVICE_ATTR_RO(stats);
++
++static int fts_probe(struct spi_device *spi)
++{
++	struct gpio_device *gdev;
++	struct fts *f;
++	int ret;
++
++	s64 up_ms = ktime_to_ms(ktime_get_boottime());
++
++	if (up_ms < 1500)
++		msleep(1500 - up_ms);	/* rails came up at ~0.05 s; FTS firmware needs ~1 s */
++
++	f = devm_kzalloc(&spi->dev, sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	f->spi = spi;
++	mutex_init(&f->lock);
++	spi_set_drvdata(spi, f);
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	spi_setup(spi);
++
++	f->input = devm_input_allocate_device(&spi->dev);
++	if (!f->input)
++		return -ENOMEM;
++	f->input->name = "stmfts-b0s";
++	f->input->id.bustype = BUS_SPI;
++	input_set_abs_params(f->input, ABS_MT_POSITION_X, 0, COORD_MAX, 0, 0);
++	input_set_abs_params(f->input, ABS_MT_POSITION_Y, 0, COORD_MAX, 0, 0);
++	input_set_abs_params(f->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	input_set_abs_params(f->input, ABS_MT_TOUCH_MINOR, 0, 255, 0, 0);
++	input_set_abs_params(f->input, ABS_MT_PRESSURE, 0, 63, 0, 0);
++	ret = input_mt_init_slots(f->input, MAX_SLOTS, INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
++	if (ret)
++		return ret;
++	ret = input_register_device(f->input);
++	if (ret)
++		return ret;
++
++	fts_hw_init(f);
++
++	gdev = gpio_device_find_by_label(irq_bank);
++	if (gdev) {
++		f->irq_gpio = gpio_device_get_desc(gdev, irq_pin);
++		gpio_device_put(gdev);
++		if (IS_ERR(f->irq_gpio))
++			f->irq_gpio = NULL;
++	}
++	dev_info(&spi->dev, "irq gpio %s-%d: %s, level %d\n", irq_bank, irq_pin,
++		 f->irq_gpio ? "found" : "NOT found", f->irq_gpio ? gpiod_get_raw_value(f->irq_gpio) : -1);
++
++	if (!poll_ms && f->irq_gpio) {
++		f->irq = gpiod_to_irq(f->irq_gpio);
++		if (f->irq > 0)
++			ret = devm_request_threaded_irq(&spi->dev, f->irq, NULL, fts_irq,
++							IRQF_TRIGGER_LOW | IRQF_ONESHOT, "stmfts-b0s", f);
++		else
++			ret = f->irq;
++		dev_info(&spi->dev, "irq %d request: %d\n", f->irq, ret);
++		if (ret)
++			poll_ms = 10;
++	} else if (!poll_ms) {
++		poll_ms = 10;
++	}
++	if (poll_ms) {
++		INIT_DELAYED_WORK(&f->poll, fts_poll);
++		schedule_delayed_work(&f->poll, msecs_to_jiffies(poll_ms));
++		dev_info(&spi->dev, "polling every %d ms\n", poll_ms);
++	}
++	device_create_file(&spi->dev, &dev_attr_stats);
++	return 0;
++}
++
++static void fts_remove(struct spi_device *spi)
++{
++	struct fts *f = spi_get_drvdata(spi);
++
++	device_remove_file(&spi->dev, &dev_attr_stats);
++	if (poll_ms)
++		cancel_delayed_work_sync(&f->poll);
++}
++
++static const struct of_device_id fts_of[] = {
++	{ .compatible = "stm,stm_ts_spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fts_of);
++
++static const struct spi_device_id fts_ids[] = {
++	{ "stm_ts_spi", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, fts_ids);
++
++static struct spi_driver fts_driver = {
++	.driver = {
++		.name = "stmfts_b0s",
++		.of_match_table = fts_of,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.id_table = fts_ids,
++	.probe = fts_probe,
++	.remove = fts_remove,
++};
++module_spi_driver(fts_driver);
++
++MODULE_DESCRIPTION("b0s STM FTS multitouch over SPI (vendor protocol, mainline)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/samsung/kx-b0s-boot.c b/drivers/soc/samsung/kx-b0s-boot.c
+index 0c6f6d420..3eceb2225 100644
+--- a/drivers/soc/samsung/kx-b0s-boot.c
++++ b/drivers/soc/samsung/kx-b0s-boot.c
+@@ -57,6 +57,9 @@ static const struct kx_rail kx_rails[] __initconst = {
+ 	{ "LDO7 usb12",     0, 0xB8, 0x12, 0xB9, 0x90 },
+ 	{ "LDO20 usb18",    0, 0xCC, 0x20, 0,    0    },
+ 	{ "LDO16 usb33",    1, 0xEB, 0x34, 0,    0    },
++	/* touch (k1b259): tsp_io 1.8 V first, then tsp_avdd 3.0 V; vendor DT stm,stm_ts_spi */
++	{ "LDO28 tsp_io",   0, 0xD4, 0x18, 0,    0    },
++	{ "LDO17s tsp_avdd", 1, 0xEC, 0x30, 0,    0    },
+ };
+ 
+ static void __iomem *kx_sram, *kx_mbox;
+-- 
+2.53.0
+

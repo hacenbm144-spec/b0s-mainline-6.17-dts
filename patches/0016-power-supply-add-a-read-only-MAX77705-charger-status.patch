@@ -1,0 +1,197 @@
+From 51ba23f3c08f37e81ca660c9658cf1c86b2d31d4 Mon Sep 17 00:00:00 2001
+From: hacenbm144 <hacenbm144@gmail.com>
+Date: Fri, 18 Dec 2026 17:19:11 +0000
+Subject: [PATCH 16/17] power: supply: add a read-only MAX77705 charger status
+ driver
+
+Report online, status and charge type from the MAX77705 charger. S-Boot
+already configures the charger, so this driver never writes to it.
+
+Signed-off-by: hacenbm144 <hacenbm144@gmail.com>
+Assisted-by: Anthropic Claude
+---
+ drivers/power/supply/Kconfig               |   7 +
+ drivers/power/supply/Makefile              |   1 +
+ drivers/power/supply/kx_max77705_chgstat.c | 145 +++++++++++++++++++++
+ 3 files changed, 153 insertions(+)
+ create mode 100644 drivers/power/supply/kx_max77705_chgstat.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 79ddb006e..cc1572943 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1074,4 +1074,11 @@ config FUEL_GAUGE_MM8013
+ 	  the state of charge, temperature, cycle count, actual and design
+ 	  capacity, etc.
+ 
++config CHARGER_KX_MAX77705_STATUS
++	tristate "MAX77705 charger status, read-only (b0s)"
++	depends on I2C
++	help
++	  Reports online/status/charge type from the MAX77705 charger at 0x69
++	  without ever writing it (compatible kx,max77705-charger-status).
++
+ endif # POWER_SUPPLY
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f943c9150..2d0ab487f 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -122,3 +122,4 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
++obj-$(CONFIG_CHARGER_KX_MAX77705_STATUS)	+= kx_max77705_chgstat.o
+diff --git a/drivers/power/supply/kx_max77705_chgstat.c b/drivers/power/supply/kx_max77705_chgstat.c
+new file mode 100644
+index 000000000..85be3ba7f
+--- /dev/null
++++ b/drivers/power/supply/kx_max77705_chgstat.c
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * kxchgstat - READ-ONLY MAX77705 charger status for b0s native 6.17 (I2C 0x69 on hsi2c_24).
++ * Never writes the charger: the bootloader already configures it (k1b259: CNFG_00 0x05 charger+buck,
++ * DETAILS_01 CHG_DTLS 1 = fast-charge CC with USB in).  Register map from mainline max77705 headers:
++ *   0xB3 DETAILS_00: CHGIN_DTLS [6:5] (3 = input valid), BATP_DTLS bit0
++ *   0xB4 DETAILS_01: CHG_DTLS [3:0], BAT_DTLS [6:4]
++ * Binds to "kx,max77705-charger-status" (or i2c id) so the mainline charger driver, whose probe
++ * rewrites the configuration, can never attach through this node.
++ */
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/power_supply.h>
++
++#define REG_DETAILS_00	0xb3
++#define REG_DETAILS_01	0xb4
++#define REG_CNFG_00	0xb7
++#define REG_CNFG_09	0xc0
++
++struct kxchg {
++	struct i2c_client *c;
++	struct power_supply *psy;
++};
++
++static int rd(struct kxchg *k, u8 reg)
++{
++	return i2c_smbus_read_byte_data(k->c, reg);
++}
++
++static int kxchg_get(struct power_supply *psy, enum power_supply_property psp,
++		     union power_supply_propval *val)
++{
++	struct kxchg *k = power_supply_get_drvdata(psy);
++	int d0 = rd(k, REG_DETAILS_00), d1 = rd(k, REG_DETAILS_01), chg;
++
++	if (d0 < 0 || d1 < 0)
++		return -EIO;
++	chg = d1 & 0xf;
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = ((d0 >> 5) & 3) == 3;
++		break;
++	case POWER_SUPPLY_PROP_STATUS:
++		if (((d0 >> 5) & 3) != 3)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (chg <= 3)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;	/* prequal, CC, CV, top-off */
++		else if (chg == 4)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		if (chg == 0)
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++		else if (chg == 1 || chg == 2)
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
++		else if (chg == 3)
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++		else
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_NONE;
++		break;
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static enum power_supply_property kxchg_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++};
++
++static const struct power_supply_desc kxchg_desc = {
++	.name = "max77705-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = kxchg_props,
++	.num_properties = ARRAY_SIZE(kxchg_props),
++	.get_property = kxchg_get,
++};
++
++static ssize_t regs_show(struct device *dev, struct device_attribute *a, char *buf)
++{
++	struct kxchg *k = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "details00=%02x details01=%02x cnfg00=%02x cnfg09=%02x\n",
++			  rd(k, REG_DETAILS_00) & 0xff, rd(k, REG_DETAILS_01) & 0xff,
++			  rd(k, REG_CNFG_00) & 0xff, rd(k, REG_CNFG_09) & 0xff);
++}
++static DEVICE_ATTR_RO(regs);
++
++static int kxchg_probe(struct i2c_client *c)
++{
++	struct power_supply_config cfg = {};
++	struct kxchg *k;
++	int d0;
++
++	k = devm_kzalloc(&c->dev, sizeof(*k), GFP_KERNEL);
++	if (!k)
++		return -ENOMEM;
++	k->c = c;
++	i2c_set_clientdata(c, k);
++	d0 = rd(k, REG_DETAILS_00);
++	if (d0 < 0)
++		return dev_err_probe(&c->dev, d0, "charger does not answer\n");
++	cfg.drv_data = k;
++	cfg.fwnode = dev_fwnode(&c->dev);
++	k->psy = devm_power_supply_register(&c->dev, &kxchg_desc, &cfg);
++	if (IS_ERR(k->psy))
++		return PTR_ERR(k->psy);
++	device_create_file(&c->dev, &dev_attr_regs);
++	dev_info(&c->dev, "read-only charger status: details00=%02x details01=%02x\n",
++		 d0, rd(k, REG_DETAILS_01));
++	return 0;
++}
++
++static void kxchg_remove(struct i2c_client *c)
++{
++	device_remove_file(&c->dev, &dev_attr_regs);
++}
++
++static const struct of_device_id kxchg_of[] = {
++	{ .compatible = "kx,max77705-charger-status" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, kxchg_of);
++
++static const struct i2c_device_id kxchg_id[] = {
++	{ "kxchgstat" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, kxchg_id);
++
++static struct i2c_driver kxchg_driver = {
++	.driver = { .name = "kxchgstat", .of_match_table = kxchg_of },
++	.probe = kxchg_probe,
++	.remove = kxchg_remove,
++	.id_table = kxchg_id,
++};
++module_i2c_driver(kxchg_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("b0s read-only MAX77705 charger status");
+-- 
+2.53.0
+
