@@ -13,21 +13,30 @@ Usage:
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
 
 # (compiled regex, replacement, description) -- extend as needed
 PATTERNS = [
-    (re.compile(r"<device-id>", re.IGNORECASE), "<device-serial>",
-     "device serial"),
     (re.compile(r"\b[A-Za-z]:[\\/](?:[^\s<>:\"|?*]+[\\/])*[^\s<>:\"|?*]*"),
      "<host-path>", "Windows path"),
-    (re.compile(r"(?<![\w])/home/[\w.-]+(?:/\S*)?"),
-     "<host-path>", "unix home path"),
-    (re.compile(r"\b(?:user)[\\/][^\s\"<>|]*", re.IGNORECASE),
-     "<host-path>", "user directory"),
+    (re.compile(r"(?<![\w])/(?:home/[\w.-]+|mnt/[a-z])(?:/[^\s\"'<>)]*)?"),
+     "<host-path>", "unix home or drive path"),
 ]
+
+# Identifiers to remove (serial, IMEI, ...) are never written in this file.
+# Put one per line in ~/.b0s-private-ids, or in the file named by B0S_PRIVATE_IDS.
+PRIVATE_IDS = Path(os.environ.get("B0S_PRIVATE_IDS", Path.home() / ".b0s-private-ids"))
+if PRIVATE_IDS.is_file():
+    for _id in PRIVATE_IDS.read_text(encoding="utf-8").split():
+        PATTERNS.append((re.compile(re.escape(_id), re.IGNORECASE), "<device-id>", "private identifier"))
+else:
+    sys.exit(f"refusing to run: no list of private identifiers at {PRIVATE_IDS}")
+
+# Rewriting code breaks it (an #include once became "<host-path>"): in these files paths are only reported.
+REPORT_ONLY = {".c", ".h", ".py", ".sh", ".dts", ".dtsi"}
 
 TEXT_SUFFIXES = {".md", ".patch", ".py", ".ps1", ".txt", ".sh",
                  ".c", ".h", ".dts", ".dtsi", ".json", ".yml", ".yaml"}
@@ -81,7 +90,9 @@ def main():
         print(f"{f.relative_to(root)}:")
         for desc, sample in hits:
             print(f"    [{desc}] {sample}")
-        if args.apply:
+        if args.apply and f.suffix.lower() in REPORT_ONLY:
+            print("    -> code file: fix by hand")
+        elif args.apply:
             f.write_text(cleaned, encoding="utf-8")
             print("    -> sanitized")
         total += len(hits)
